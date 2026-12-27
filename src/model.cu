@@ -7905,13 +7905,20 @@ void NemoChonkEngine::run_dsa_tree_devmask(
             st.idx_k_fp8, st.idx_k_scale, st.dosa_page_minmax, d_kv_pos_ptr, T, pt_gpu);
     }
 
+    const bool use_splitk_mqa = opts_.use_dsa_v8 && st.fp8_kv && T <= 64;
     CHONK_CUDA_CHECK(launch_dsa_tree_mqa_devmask(
         st.fp8_kv,
         d_idx_q_fp8_, d_idx_w_tilde_, st.idx_k_fp8, st.idx_k_scale,
         d_idx_scores_, d_idx_topk_, d_idx_topk_len_,
-        d_dsa_q_, st.kv_fp8, st.k_bf16, st.v_bf16, d_dsa_o_,
+        use_splitk_mqa ? nullptr : d_dsa_q_, st.kv_fp8, st.k_bf16, st.v_bf16,
+        use_splitk_mqa ? nullptr : d_dsa_o_,
         d_kv_pos_ptr, d_packed_anc_masks,
         opts_.max_seq_len, cfg_.dsa.topk, T, pt_gpu, stream_));
+    if (use_splitk_mqa) {
+        launch_dsa_splitk_mqa(
+            d_dsa_q_, st.kv_fp8, pt_gpu, nullptr, d_idx_topk_, d_idx_topk_len_,
+            d_dsa_o_, T, max_pages_per_seq_, cfg_.dsa.topk, 0, stream_);
+    }
 
     if ((!w.wo.fitq_dense.loaded || T > opts_.fitq_max_m) && T >= 1 && T <= 16 &&
         w.wo.dtype == WeightDType::FP8 && w.wo.w_fp8 != nullptr && (w.wo.in_dim & 63) == 0) {
