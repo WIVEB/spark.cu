@@ -1610,10 +1610,203 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK, 4) gemv_bf16_small_n_m16_ke
     }
 }
 
+// Zero-Spill Single-Read M=17..32 K-Parallel BF16 Tensor Core GEMM:
+//   - Eliminates 7x L2::evict_first redundant DRAM reads & 6x extra kernel launches at M=32
+//     (68 BF16 projections/step: 28x w.gate [512x3072], 32x w_decay_beta [96x3072], 8x idx_wk [128x3072])!
+//   - Reuses each 32-BF16 coalesced weight burst (4-shuffle 4x4 XOR transpose) across BOTH M=0..15 and M=16..31
+//     via mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 (exact FP32 accumulation, <= 1 BF16 ULP vs FP32 ref).
+//   - K-parallelism (K_WARPS=8 for N<=768 -> K_CTA=256, 12 steps for K=3072; K_WARPS=4 for N>768 -> K_CTA=128)
+//     uses 16.5 KiB / 8.5 KiB static SMEM (2 / 4 CTAs/SM in 48 KiB), 72 / 62 regs/thread (0 spills on sm_121a),
+//     and 0 SMEM bank conflicts in the K-loop (STS.128 / LDS.32).
+template <int N_WARPS, int K_WARPS, typename OutT = __nv_bfloat16>
+__global__ void __launch_bounds__(N_WARPS * K_WARPS * 32, 2) gemm_m32_bf16_tc_kernel(
+    const __nv_bfloat16* __restrict__ W, // [N, K] BF16 (K multiple of 32)
+    const __nv_bfloat16* __restrict__ X, // [M, K] BF16 (1 <= M <= 32)
+    OutT* __restrict__ Y,                // [M, N] BF16 or FP32
+    int M, int N, int K) {
+
+    static_assert(K_WARPS == 4 || K_WARPS == 8, "K_WARPS must be 4 or 8");
+    constexpr uint32_t TOTAL_WARPS   = static_cast<uint32_t>(N_WARPS * K_WARPS);
+    constexpr uint32_t THREADS       = TOTAL_WARPS * 32u;
+    constexpr uint32_t OUT_TILE      = static_cast<uint32_t>(N_WARPS) * 8u;
+    constexpr uint32_t K_CTA         = static_cast<uint32_t>(K_WARPS) * 32u;
+    constexpr uint32_t K_CTA_U4      = K_CTA >> 3;
+    constexpr uint32_t TOTAL_XU4     = 32u * K_CTA_U4;
+    // Padded stride: (K_CTA/2 + 4) uint32_t words -> 16B aligned AND (stride % 32 == 4) -> 0 bank conflicts!
+    constexpr uint32_t SX_STRIDE_U32 = (K_CTA >> 1) + 4u;
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t wid     = tid >> 5;
+    const uint32_t nw      = wid / static_cast<uint32_t>(K_WARPS);
+    const uint32_t kw      = wid % static_cast<uint32_t>(K_WARPS);
+    const uint32_t lane    = tid & 31u;
+    const uint32_t g       = lane >> 2;
+    const uint32_t t       = lane & 3u;
+
+    const uint32_t block_n = blockIdx.x * OUT_TILE;
+    const uint32_t rn      = block_n + nw * 8u + g;
+    const bool     rn_valid = (rn < static_cast<uint32_t>(N));
+    const uint4*   w_u4_row = rn_valid
+        ? reinterpret_cast<const uint4*>(W + static_cast<size_t>(rn) * K)
+        : nullptr;
+
+    // Static SMEM union (POD uint32_t/float): 16.5 KiB for (1,8) -> 2 CTAs/SM; 8.5 KiB for (2,4) -> 4 CTAs/SM in 48 KiB!
+    __shared__ union {
+        alignas(16) uint32_t sX[32][SX_STRIDE_U32];
+        alignas(16) float    s_red[K_WARPS][32][OUT_TILE];
+    } sm;
+
+    auto load_x_tile = [&](uint32_t k_base) {
+#pragma unroll
+        for (uint32_t idx = tid; idx < TOTAL_XU4; idx += THREADS) {
+            const uint32_t r    = idx / K_CTA_U4;
+            const uint32_t c_u4 = idx % K_CTA_U4;
+            const uint32_t c    = c_u4 << 3;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (r < static_cast<uint32_t>(M) && (k_base + c) < static_cast<uint32_t>(K)) {
+                v = ld_nc_u4(reinterpret_cast<const uint4*>(
+                    X + static_cast<size_t>(r) * K + k_base + c));
+            }
+            *reinterpret_cast<uint4*>(&sm.sX[r][c_u4 << 2]) = v;
+        }
+    };
+
+    auto bf16_mma = [](float& d0, float& d1, float& d2, float& d3,
+                       uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                       uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+        (void)d0; (void)d1; (void)d2; (void)d3; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+    };
+
+    const uint64_t l2_pol = mxfp4_l2_evict_policy();
+    const uint32_t n_k    = (static_cast<uint32_t>(K) + K_CTA - 1u) / K_CTA;
+    const uint32_t kw_k0  = kw * 32u;
+    const uint32_t k_u32  = kw * 16u;
+
+    float d0_0 = 0.f, d1_0 = 0.f, d2_0 = 0.f, d3_0 = 0.f; // tokens 0..15
+    float d0_1 = 0.f, d1_1 = 0.f, d2_1 = 0.f, d3_1 = 0.f; // tokens 16..31
+
+    // Stage-0 streaming weight prefetch overlapping with first X tile load
+    uint4 w_cur = (rn_valid && kw_k0 < static_cast<uint32_t>(K))
+        ? ld_fp8_evict_l2_256b_u4(w_u4_row + (kw_k0 >> 3) + t, l2_pol)
+        : make_uint4(0u, 0u, 0u, 0u);
+
+    for (uint32_t ki = 0u; ki < n_k; ++ki) {
+        load_x_tile(ki * K_CTA);
+        __syncthreads();
+
+        // 2-stage weight prefetch BEFORE 4x4 transpose & 4 MMAs
+        uint4 w_nxt = make_uint4(0u, 0u, 0u, 0u);
+        const bool has_next = (ki + 1u < n_k);
+        if (has_next) {
+            const uint32_t next_kw_k = (ki + 1u) * K_CTA + kw_k0;
+            if (rn_valid && next_kw_k < static_cast<uint32_t>(K)) {
+                w_nxt = ld_fp8_evict_l2_256b_u4(w_u4_row + (next_kw_k >> 3) + t, l2_pol);
+            }
+        }
+
+        // 4-shuffle in-register 4x4 transpose across lanes t=0..3 (same g)
+        uint32_t r0 = w_cur.x, r1 = w_cur.y, r2 = w_cur.z, r3 = w_cur.w;
+        {
+            const uint32_t s1a = (t & 1u) ? r0 : r1;
+            const uint32_t s1b = (t & 1u) ? r2 : r3;
+            const uint32_t g1a = __shfl_xor_sync(0xFFFFFFFFu, s1a, 1);
+            const uint32_t g1b = __shfl_xor_sync(0xFFFFFFFFu, s1b, 1);
+            if (t & 1u) { r0 = g1a; r2 = g1b; } else { r1 = g1a; r3 = g1b; }
+        }
+        {
+            const uint32_t s2a = (t & 2u) ? r0 : r2;
+            const uint32_t s2b = (t & 2u) ? r1 : r3;
+            const uint32_t g2a = __shfl_xor_sync(0xFFFFFFFFu, s2a, 2);
+            const uint32_t g2b = __shfl_xor_sync(0xFFFFFFFFu, s2b, 2);
+            if (t & 2u) { r0 = g2a; r1 = g2b; } else { r2 = g2a; r3 = g2b; }
+        }
+
+        // First k16 (r0, r1) reused across tokens 0..15 and 16..31
+        {
+            const uint32_t a0 = sm.sX[g      ][k_u32 + t];
+            const uint32_t a1 = sm.sX[g + 8u ][k_u32 + t];
+            const uint32_t a2 = sm.sX[g      ][k_u32 + 4u + t];
+            const uint32_t a3 = sm.sX[g + 8u ][k_u32 + 4u + t];
+            bf16_mma(d0_0, d1_0, d2_0, d3_0, a0, a1, a2, a3, r0, r1);
+        }
+        {
+            const uint32_t a0 = sm.sX[g + 16u][k_u32 + t];
+            const uint32_t a1 = sm.sX[g + 24u][k_u32 + t];
+            const uint32_t a2 = sm.sX[g + 16u][k_u32 + 4u + t];
+            const uint32_t a3 = sm.sX[g + 24u][k_u32 + 4u + t];
+            bf16_mma(d0_1, d1_1, d2_1, d3_1, a0, a1, a2, a3, r0, r1);
+        }
+        // Second k16 (r2, r3) reused across tokens 0..15 and 16..31
+        {
+            const uint32_t a0 = sm.sX[g      ][k_u32 + 8u + t];
+            const uint32_t a1 = sm.sX[g + 8u ][k_u32 + 8u + t];
+            const uint32_t a2 = sm.sX[g      ][k_u32 + 12u + t];
+            const uint32_t a3 = sm.sX[g + 8u ][k_u32 + 12u + t];
+            bf16_mma(d0_0, d1_0, d2_0, d3_0, a0, a1, a2, a3, r2, r3);
+        }
+        {
+            const uint32_t a0 = sm.sX[g + 16u][k_u32 + 8u + t];
+            const uint32_t a1 = sm.sX[g + 24u][k_u32 + 8u + t];
+            const uint32_t a2 = sm.sX[g + 16u][k_u32 + 12u + t];
+            const uint32_t a3 = sm.sX[g + 24u][k_u32 + 12u + t];
+            bf16_mma(d0_1, d1_1, d2_1, d3_1, a0, a1, a2, a3, r2, r3);
+        }
+
+        w_cur = w_nxt;
+        if (has_next) __syncthreads();
+    }
+
+    // Barrier before reusing SMEM union for K-warp reduction
+    __syncthreads();
+
+    const uint32_t col_local = nw * 8u + 2u * t;
+    *reinterpret_cast<float2*>(&sm.s_red[kw][g      ][col_local]) = make_float2(d0_0, d1_0);
+    *reinterpret_cast<float2*>(&sm.s_red[kw][g + 8u ][col_local]) = make_float2(d2_0, d3_0);
+    *reinterpret_cast<float2*>(&sm.s_red[kw][g + 16u][col_local]) = make_float2(d0_1, d1_1);
+    *reinterpret_cast<float2*>(&sm.s_red[kw][g + 24u][col_local]) = make_float2(d2_1, d3_1);
+    __syncthreads();
+
+    constexpr uint32_t TOTAL_OUT = 32u * OUT_TILE;
+#pragma unroll
+    for (uint32_t idx = tid; idx < TOTAL_OUT; idx += THREADS) {
+        const uint32_t tok      = idx / OUT_TILE;
+        const uint32_t rn_local = idx % OUT_TILE;
+        const uint32_t gn       = block_n + rn_local;
+        if (tok < static_cast<uint32_t>(M) && gn < static_cast<uint32_t>(N)) {
+            float v;
+            if constexpr (K_WARPS == 4) {
+                v = (sm.s_red[0][tok][rn_local] + sm.s_red[1][tok][rn_local]) +
+                    (sm.s_red[2][tok][rn_local] + sm.s_red[3][tok][rn_local]);
+            } else {
+                const float lo = (sm.s_red[0][tok][rn_local] + sm.s_red[1][tok][rn_local]) +
+                                 (sm.s_red[2][tok][rn_local] + sm.s_red[3][tok][rn_local]);
+                const float hi = (sm.s_red[4][tok][rn_local] + sm.s_red[5][tok][rn_local]) +
+                                 (sm.s_red[6][tok][rn_local] + sm.s_red[7][tok][rn_local]);
+                v = lo + hi;
+            }
+            if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+                Y[static_cast<size_t>(tok) * N + gn] = __float2bfloat16_rn(v);
+            } else {
+                Y[static_cast<size_t>(tok) * N + gn] = v;
+            }
+        }
+    }
+}
+
 template <typename OutT = __nv_bfloat16>
 inline void launch_gemv_bf16(
     const __nv_bfloat16* W, const __nv_bfloat16* X, OutT* Y,
     int M, int N, int K, cudaStream_t stream = 0) {
+
+    if (M <= 0 || N <= 0 || K <= 0) return;
 
     // Tiny N <= 32 (e.g. DSA idx_weights_proj N=4): launch N*M CTAs with 4 warps/CTA so SMs stay saturated!
     if (N <= 32 && (K & 7) == 0) {
@@ -1638,6 +1831,30 @@ inline void launch_gemv_bf16(
             else if (N <= 1536) gemm_m16_bf16_tc_kernel<2, OutT, false><<<(N + 15) / 16, 64, 0, stream>>>(W, X, Y, M, N, K);
             else if (N <= 4608) gemm_m16_bf16_tc_kernel<4, OutT, false><<<(N + 31) / 32, 128, 0, stream>>>(W, X, Y, M, N, K);
             else                gemm_m16_bf16_tc_kernel<8, OutT, false><<<(N + 63) / 64, 256, 0, stream>>>(W, X, Y, M, N, K);
+        }
+        return;
+    }
+
+    // M=17..32 single-read K-parallel BF16 Tensor Core GEMM:
+    //   - Eliminates 7x L2::evict_first redundant DRAM reads & 6x extra launches at M=32!
+    //   - N <= 768 (w_decay_beta N=96, idx_wk N=128, w.gate N=512): N_WARPS=1, K_WARPS=8 (BN=8, K_CTA=256)
+    //   - N > 768 (large projections / BF16 LM head): N_WARPS=2, K_WARPS=4 (BN=16, K_CTA=128)
+    if (M >= 17 && M <= 32 && (K & 31) == 0) {
+        if (N <= 768) {
+            gemm_m32_bf16_tc_kernel<1, 8, OutT><<<(N + 7) / 8, 256, 0, stream>>>(W, X, Y, M, N, K);
+        } else {
+            gemm_m32_bf16_tc_kernel<2, 4, OutT><<<(N + 15) / 16, 256, 0, stream>>>(W, X, Y, M, N, K);
+        }
+        return;
+    }
+
+    // M > 32 (e.g. C=64 decode with pf_thresh=64): tile in 32-row single-read TC chunks instead of 5-row GEMV!
+    if (M > 32 && (K & 31) == 0) {
+        for (int off = 0; off < M; off += 32) {
+            const int chunk = (M - off < 32) ? (M - off) : 32;
+            launch_gemv_bf16<OutT>(
+                W, X + static_cast<size_t>(off) * K, Y + static_cast<size_t>(off) * N,
+                chunk, N, K, stream);
         }
         return;
     }
