@@ -43,6 +43,7 @@ CORE_HDRS   := $(SRC_DIR)/json_min.hpp $(SRC_DIR)/config.hpp $(SRC_DIR)/safetens
 KERNEL_HDRS := $(SRC_DIR)/kernels_mxfp4.cuh $(SRC_DIR)/kernels_int4.cuh $(SRC_DIR)/kernels_fp8.cuh \
                $(SRC_DIR)/kernels_gdp.cuh $(SRC_DIR)/kernels_dsa.cuh $(SRC_DIR)/kernels_misc.cuh \
                $(SRC_DIR)/kernels_sm121_prefill.cuh $(SRC_DIR)/prefill_fp8.cuh $(SRC_DIR)/prefill_nvfp4.cuh \
+               $(SRC_DIR)/prefill_mxfp8.cuh \
                $(SRC_DIR)/kernels_mxfp4_w25.cuh $(SRC_DIR)/kernels_moe_adaptive.cuh \
                $(SRC_DIR)/kernels_q3nl_linear.cuh $(SRC_DIR)/kernels_dflash2.cuh \
                $(SRC_DIR)/kernels_sparse_w2.cuh $(SRC_DIR)/kernels_nvfp4_wht16.cuh \

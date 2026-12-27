@@ -4591,7 +4591,8 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
     for (int s = 0; s < kMaxBatchSlots; ++s) reset_slot(s);
     slot_in_use_[0] = true;
 
-    // Warm up cuBLAS Tensor Core kernels ONCE at load time (eliminates ~165 ms cold lazy-init penalty on first prefill!)
+    // Warm up cuBLAS Tensor Core kernels (BF16-out and FP32-out) ONCE at load time
+    // (eliminates ~165 ms cold lazy-init penalty on first prefill, including sub-2048 FP32 router GEMMs!)
     if (cublas_handle_ != nullptr && d_normed_ != nullptr && d_mix_out_ != nullptr) {
         const float alpha = 1.0f, beta = 0.0f;
         cublasGemmEx(static_cast<cublasHandle_t>(cublas_handle_), CUBLAS_OP_T, CUBLAS_OP_N,
@@ -4600,6 +4601,14 @@ void NemoChonkEngine::load(const std::string& model_dir, const EngineOptions& op
                      d_normed_, CUDA_R_16BF, 32,
                      &beta, d_mix_out_, CUDA_R_16BF, 32,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (d_router_logits_ != nullptr) {
+            cublasGemmEx(static_cast<cublasHandle_t>(cublas_handle_), CUBLAS_OP_T, CUBLAS_OP_N,
+                         32, 16, 32, &alpha,
+                         d_normed_, CUDA_R_16BF, 32,
+                         d_normed_, CUDA_R_16BF, 32,
+                         &beta, d_router_logits_, CUDA_R_32F, 32,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
         CHONK_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
     CHONK_CUDA_CHECK(cudaGetLastError());
