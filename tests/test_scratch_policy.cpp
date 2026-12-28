@@ -624,6 +624,54 @@ void test_dflash_flush_staged_taps_after_dyn_morph() {
     std::printf("[PASS] Test 10: DFlash staged tap flush (T=513) after DynMorph (T=5) grows/rebinds Prefill with 0 graph destroys\n");
 }
 
+void test_plan_dflash_ingest_chunking_and_alignment() {
+    // 1. Decode (cap=64) -> staged flush (T=513) must trigger ensure_scratch(513).
+    const auto p_flush = chonk::plan_dflash_ingest(513, 2048, 32768, chonk::ScratchPool::Decode, 64);
+    CHECK(p_flush.max_chunk == 2048);
+    CHECK(p_flush.req_chunk == 513);
+    CHECK(p_flush.need_ensure);
+
+    // 2. Non-multiple-of-16 SPARK_PREFILL_CHUNK aligns max_chunk down to 16 when >= 16.
+    const auto p_unaligned = chonk::plan_dflash_ingest(513, 2048, 100, chonk::ScratchPool::Decode, 64);
+    CHECK(p_unaligned.max_chunk == 96);
+    CHECK(p_unaligned.req_chunk == 96);
+    CHECK(p_unaligned.need_ensure);
+
+    // Verify exact chunk coverage and 5*dim tap row stride indexing across all chunks.
+    int total = 0;
+    int chunks = 0;
+    constexpr size_t kDim = 3072;
+    const size_t row_elems = static_cast<size_t>(chonk::kDFlashTapCount) * kDim;
+    for (int off = 0; off < 513; off += p_unaligned.max_chunk) {
+        const int cn = std::min(p_unaligned.max_chunk, 513 - off);
+        CHECK(cn > 0 && cn <= p_unaligned.max_chunk);
+        CHECK(static_cast<size_t>(off) * row_elems == static_cast<size_t>(off) * 5ULL * kDim);
+        total += cn;
+        ++chunks;
+    }
+    CHECK(total == 513);
+    CHECK(chunks == 6); // 5 x 96 + 33
+
+    // 3. Tiny eff_prefill_chunk < 16 stays >= 1 without zeroing.
+    const auto p_tiny = chonk::plan_dflash_ingest(25, 2048, 10, chonk::ScratchPool::Decode, 64);
+    CHECK(p_tiny.max_chunk == 10);
+    CHECK(p_tiny.req_chunk == 10);
+    CHECK(!p_tiny.need_ensure);
+
+    // 4. Already-bound larger Prefill pool (cap=2048) + small trailing slice (T=32) must NOT downgrade.
+    const auto p_nodowngrade = chonk::plan_dflash_ingest(32, 2048, 32768, chonk::ScratchPool::Prefill, 2048);
+    CHECK(p_nodowngrade.max_chunk == 2048);
+    CHECK(p_nodowngrade.req_chunk == 32);
+    CHECK(!p_nodowngrade.need_ensure);
+
+    // 5. Uninitialized pool (None) always requests ensure_scratch.
+    const auto p_none = chonk::plan_dflash_ingest(4, 2048, 32768, chonk::ScratchPool::None, 0);
+    CHECK(p_none.need_ensure);
+    CHECK(p_none.req_chunk == 4);
+
+    std::printf("[PASS] Test 11: plan_dflash_ingest 16-alignment, non-downgrade, and chunk indexing\n");
+}
+
 } // namespace
 
 int main() {
@@ -637,6 +685,7 @@ int main() {
     test_oom_exception_safety();
     test_cli_multiturn_mtp_no_trunk_uaf();
     test_dflash_flush_staged_taps_after_dyn_morph();
+    test_plan_dflash_ingest_chunking_and_alignment();
     std::printf("ALL SCRATCH POLICY TESTS PASSED!\n");
     return 0;
 }

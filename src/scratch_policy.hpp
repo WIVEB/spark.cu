@@ -19,6 +19,7 @@ namespace chonk {
 static constexpr int kDecodeScratchCap = 64;
 static constexpr int kDecodeHiddenCap = 64;
 static constexpr int kPrefillHiddenMinCap = 512;
+static constexpr int kDFlashTapCount = 5;
 
 enum class ScratchPool : uint8_t {
     None = 0,
@@ -401,5 +402,32 @@ struct DualScratchController {
         prefill_has_taps = false;
     }
 };
+
+struct DFlashIngestPlan {
+    int max_chunk = 0;
+    int req_chunk = 0;
+    bool need_ensure = false;
+};
+
+// Computes chunking and scratch-ensure decision for non-graph dflash_ingest_taps_on_stream.
+// Aligns max_chunk down to a multiple of 16 when >= 16 so QMMA/MXFP8 fast paths stay active
+// even if SPARK_PREFILL_CHUNK is set to a non-multiple-of-16 value, and avoids downgrading an
+// already-bound larger Prefill pool during multi-chunk prefill_slot passes.
+inline DFlashIngestPlan plan_dflash_ingest(
+    int n_tokens,
+    int tap_cap,
+    int eff_prefill_chunk,
+    ScratchPool active_pool,
+    int max_batch_tokens) {
+
+    DFlashIngestPlan plan;
+    if (n_tokens <= 0) return plan;
+    int mc = std::max(1, std::min(tap_cap, eff_prefill_chunk));
+    if (mc >= 16) mc &= ~15;
+    plan.max_chunk = mc;
+    plan.req_chunk = std::min(n_tokens, mc);
+    plan.need_ensure = (active_pool == ScratchPool::None || plan.req_chunk > max_batch_tokens);
+    return plan;
+}
 
 } // namespace chonk

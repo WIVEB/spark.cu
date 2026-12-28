@@ -14220,17 +14220,18 @@ void NemoChonkEngine::dflash_ingest_taps_on_stream(const __nv_bfloat16* d_taps, 
     }
 
     // Non-graph path (e.g. dflash_flush_staged_taps with n_staged >= 512 right after 64-row decode):
-    // chunk to min(dflash_tap_cap_, effective_prefill_chunk()) and grow/bind Prefill scratch when needed
-    // without downgrading an already-bound larger prefill pool (e.g. multi-chunk prefill_slot).
-    const int max_chunk = std::max(1, std::min(dflash_tap_cap_, effective_prefill_chunk()));
-    const int req_chunk = std::min(n_tokens, max_chunk);
-    if (scratch_ctrl_.active_scratch_pool == chonk::ScratchPool::None || req_chunk > max_batch_tokens_) {
-        ensure_scratch(req_chunk);
+    // chunk to 16-aligned min(dflash_tap_cap_, effective_prefill_chunk()) and grow/bind Prefill scratch
+    // when needed without downgrading an already-bound larger prefill pool (e.g. multi-chunk prefill_slot).
+    const chonk::DFlashIngestPlan df_plan = chonk::plan_dflash_ingest(
+        n_tokens, dflash_tap_cap_, effective_prefill_chunk(),
+        scratch_ctrl_.active_scratch_pool, max_batch_tokens_);
+    if (df_plan.need_ensure) {
+        ensure_scratch(df_plan.req_chunk);
     }
 
-    const size_t row_elems = static_cast<size_t>(5) * dflash_w_.dim;
-    for (int off = 0; off < n_tokens; off += max_chunk) {
-        const int chunk_n = std::min(max_chunk, n_tokens - off);
+    const size_t row_elems = static_cast<size_t>(chonk::kDFlashTapCount) * dflash_w_.dim;
+    for (int off = 0; off < n_tokens; off += df_plan.max_chunk) {
+        const int chunk_n = std::min(df_plan.max_chunk, n_tokens - off);
         emit_chunk(d_taps + static_cast<size_t>(off) * row_elems, chunk_n, pos_start + off);
     }
 }
