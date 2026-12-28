@@ -550,6 +550,80 @@ void test_cli_multiturn_mtp_no_trunk_uaf() {
     std::printf("[PASS] Test 9: CLI multi-turn mtp_len=2^k+1 grows mtp_h_out without freeing trunk/taps\n");
 }
 
+void test_dflash_flush_staged_taps_after_dyn_morph() {
+    // Reproduces Protocol 5 (--dflash + DynMorph):
+    //   step_mtp_dyn_morph_c1 (T=5, Decode cap=64)
+    //   -> dflash_flush_staged_taps (T=513, switches to Prefill cap=1024 >= 513)
+    //   -> step_mtp_dyn_morph_c1 (T=5, rebinds immutable Decode cap=64)
+    // Proves active_scratch_cap >= 513 during flush AND graph_destroy_count == 0.
+    chonk::DualScratchController ctrl;
+    CHECK(apply_scratch(ctrl, 64, 32768).need_decode_alloc);
+    CHECK(apply_hidden(ctrl, 64, 131072, true, false).need_decode_alloc);
+
+    // 1. DynMorph decode step binds Decode pool (cap=64).
+    const auto dm0 = apply_scratch(ctrl, 5, 32768);
+    CHECK(dm0.target_pool == chonk::ScratchPool::Decode);
+    CHECK(dm0.active_scratch_cap == 64);
+    CHECK(!dm0.rebind_active_ptrs);
+    CHECK(ctrl.graph_destroy_count == 0);
+
+    // 2. dflash_flush_staged_taps(T=513) calls ensure_scratch(513) -> Prefill cap=1024 >= 513.
+    const auto flush0 = apply_scratch(ctrl, 513, 32768);
+    CHECK(flush0.target_pool == chonk::ScratchPool::Prefill);
+    CHECK(flush0.need_prefill_realloc);
+    CHECK(flush0.active_scratch_cap == 1024);
+    CHECK(flush0.active_scratch_cap >= 513);
+    CHECK(flush0.rebind_active_ptrs);
+    CHECK(ctrl.decode_cap == 64);
+    CHECK(ctrl.active_scratch_pool == chonk::ScratchPool::Prefill);
+    CHECK(ctrl.graph_destroy_count == 0);
+
+    // 3. Next DynMorph decode step rebinds back to immutable Decode pool (cap=64) with zero graph destroys.
+    const auto dm1 = apply_scratch(ctrl, 5, 32768);
+    CHECK(dm1.target_pool == chonk::ScratchPool::Decode);
+    CHECK(dm1.active_scratch_cap == 64);
+    CHECK(!dm1.need_decode_alloc);
+    CHECK(dm1.rebind_active_ptrs);
+    CHECK(ctrl.active_scratch_pool == chonk::ScratchPool::Decode);
+    CHECK(ctrl.graph_destroy_count == 0);
+
+    // 4. Subsequent flush reuses the 1024-row Prefill pool without reallocating, then returns to Decode.
+    const auto flush1 = apply_scratch(ctrl, 513, 32768);
+    CHECK(flush1.target_pool == chonk::ScratchPool::Prefill);
+    CHECK(!flush1.need_prefill_realloc);
+    CHECK(flush1.active_scratch_cap == 1024);
+    CHECK(flush1.active_scratch_cap >= 513);
+    CHECK(flush1.rebind_active_ptrs);
+    CHECK(ctrl.graph_destroy_count == 0);
+
+    const auto dm2 = apply_scratch(ctrl, 5, 32768);
+    CHECK(dm2.target_pool == chonk::ScratchPool::Decode);
+    CHECK(dm2.active_scratch_cap == 64);
+    CHECK(dm2.rebind_active_ptrs);
+    CHECK(ctrl.graph_destroy_count == 0);
+
+    // 5. Prior T=512 prefill followed by DynMorph (T=5) then flush (T=513) grows Prefill 512 -> 1024 safely.
+    chonk::DualScratchController grow_ctrl;
+    CHECK(apply_scratch(grow_ctrl, 64, 32768).need_decode_alloc);
+    const auto pf512 = apply_scratch(grow_ctrl, 512, 32768);
+    CHECK(pf512.active_scratch_cap == 512);
+    const auto dm_after_pf = apply_scratch(grow_ctrl, 5, 32768);
+    CHECK(dm_after_pf.active_scratch_cap == 64);
+    const auto flush513 = apply_scratch(grow_ctrl, 513, 32768);
+    CHECK(flush513.target_pool == chonk::ScratchPool::Prefill);
+    CHECK(flush513.need_prefill_realloc);
+    CHECK(flush513.sync_before_free);
+    CHECK(flush513.active_scratch_cap == 1024);
+    CHECK(flush513.active_scratch_cap >= 513);
+    CHECK(grow_ctrl.graph_destroy_count == 0);
+    const auto dm_back = apply_scratch(grow_ctrl, 5, 32768);
+    CHECK(dm_back.target_pool == chonk::ScratchPool::Decode);
+    CHECK(dm_back.active_scratch_cap == 64);
+    CHECK(grow_ctrl.graph_destroy_count == 0);
+
+    std::printf("[PASS] Test 10: DFlash staged tap flush (T=513) after DynMorph (T=5) grows/rebinds Prefill with 0 graph destroys\n");
+}
+
 } // namespace
 
 int main() {
@@ -562,6 +636,7 @@ int main() {
     test_boundary_guards();
     test_oom_exception_safety();
     test_cli_multiturn_mtp_no_trunk_uaf();
+    test_dflash_flush_staged_taps_after_dyn_morph();
     std::printf("ALL SCRATCH POLICY TESTS PASSED!\n");
     return 0;
 }

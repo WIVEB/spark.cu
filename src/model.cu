@@ -14193,26 +14193,50 @@ void NemoChonkEngine::dflash_ingest_taps_on_stream(const __nv_bfloat16* d_taps, 
     if (!dflash_w_.loaded || n_tokens <= 0) return;
     if (d_pos_ptr == nullptr && pos_start + n_tokens > dflash_max_ctx_) return;
 
-    // 1. Project [n_tokens, 5*3072] -> [n_tokens, 3072] + hidden_norm
-    run_linear(dflash_w_.fc, d_taps, d_dflash_ctx_c_, n_tokens, false);
-    dflash_rmsnorm_bf16_kernel<<<n_tokens, 256, 0, stream_>>>(
-        d_dflash_ctx_c_, dflash_w_.hidden_norm, d_dflash_ctx_c_, n_tokens, dflash_w_.dim, dflash_w_.rms_eps);
+    auto emit_chunk = [&](const __nv_bfloat16* chunk_taps, int chunk_n, int chunk_pos) {
+        // 1. Project [chunk_n, 5*3072] -> [chunk_n, 3072] + hidden_norm
+        run_linear(dflash_w_.fc, chunk_taps, d_dflash_ctx_c_, chunk_n, false);
+        dflash_rmsnorm_bf16_kernel<<<chunk_n, 256, 0, stream_>>>(
+            d_dflash_ctx_c_, dflash_w_.hidden_norm, d_dflash_ctx_c_, chunk_n, dflash_w_.dim, dflash_w_.rms_eps);
 
-    // 2. For each of 5 layers: fused KV projection (NVFP4!) + k_norm + optional RoPE + store KV cache
-    for (int l = 0; l < dflash_w_.num_layers; ++l) {
-        const auto& lw = dflash_w_.layers[l];
-        run_linear(lw.wkv_ctx, d_dflash_ctx_c_, d_dflash_ctx_kv_, n_tokens, false);
-        const int ring = lw.window;
-        const int cap  = (lw.window > 0) ? lw.window : dflash_max_ctx_;
-        dflash_ctx_kv_norm_rope_store_kernel<<<dim3(dflash_w_.n_kv_heads, n_tokens), 128, 0, stream_>>>(
-            d_dflash_ctx_kv_, lw.k_norm, d_dflash_k_cache_[l], d_dflash_v_cache_[l],
-            n_tokens, dflash_w_.n_kv_heads, dflash_w_.head_dim,
-            pos_start, d_pos_ptr, ring, cap, lw.use_rope ? 1 : 0, dflash_w_.rms_eps, dflash_w_.rope_theta, 0);
+        // 2. For each of 5 layers: fused KV projection (NVFP4!) + k_norm + optional RoPE + store KV cache
+        for (int l = 0; l < dflash_w_.num_layers; ++l) {
+            const auto& lw = dflash_w_.layers[l];
+            run_linear(lw.wkv_ctx, d_dflash_ctx_c_, d_dflash_ctx_kv_, chunk_n, false);
+            const int ring = lw.window;
+            const int cap  = (lw.window > 0) ? lw.window : dflash_max_ctx_;
+            dflash_ctx_kv_norm_rope_store_kernel<<<dim3(dflash_w_.n_kv_heads, chunk_n), 128, 0, stream_>>>(
+                d_dflash_ctx_kv_, lw.k_norm, d_dflash_k_cache_[l], d_dflash_v_cache_[l],
+                chunk_n, dflash_w_.n_kv_heads, dflash_w_.head_dim,
+                chunk_pos, d_pos_ptr, ring, cap, lw.use_rope ? 1 : 0, dflash_w_.rms_eps, dflash_w_.rope_theta, 0);
+        }
+    };
+
+    if (d_pos_ptr != nullptr) {
+        // CUDA Graph capture path: caller already ensured scratch capacity; never reallocate/rebind mid-capture.
+        if (n_tokens > dflash_tap_cap_) return;
+        emit_chunk(d_taps, n_tokens, pos_start);
+        return;
+    }
+
+    // Non-graph path (e.g. dflash_flush_staged_taps with n_staged >= 512 right after 64-row decode):
+    // chunk to min(dflash_tap_cap_, effective_prefill_chunk()) and grow/bind Prefill scratch when needed
+    // without downgrading an already-bound larger prefill pool (e.g. multi-chunk prefill_slot).
+    const int max_chunk = std::max(1, std::min(dflash_tap_cap_, effective_prefill_chunk()));
+    const int req_chunk = std::min(n_tokens, max_chunk);
+    if (scratch_ctrl_.active_scratch_pool == chonk::ScratchPool::None || req_chunk > max_batch_tokens_) {
+        ensure_scratch(req_chunk);
+    }
+
+    const size_t row_elems = static_cast<size_t>(5) * dflash_w_.dim;
+    for (int off = 0; off < n_tokens; off += max_chunk) {
+        const int chunk_n = std::min(max_chunk, n_tokens - off);
+        emit_chunk(d_taps + static_cast<size_t>(off) * row_elems, chunk_n, pos_start + off);
     }
 }
 
 void NemoChonkEngine::dflash_ingest_from_last_taps(int slot, int n_tokens, int pos_start) {
-    if (!dflash_w_.loaded || slot < 0 || slot >= 4 || n_tokens <= 0) return;
+    if (!dflash_w_.loaded || slot < 0 || slot >= 4 || n_tokens <= 0 || n_tokens > dflash_tap_cap_) return;
     if (dflash_cache_slot_ != slot || dflash_cache_ctx_len_ != pos_start) return;
     if (pos_start + n_tokens > dflash_max_ctx_) {
         dflash_cache_slot_ = -1;
@@ -14258,7 +14282,7 @@ void NemoChonkEngine::dflash_stage_last_taps(int slot, int n_tokens, int staged_
 }
 
 void NemoChonkEngine::dflash_flush_staged_taps(int slot, int n_staged, int pos_start) {
-    if (!dflash_w_.loaded || slot < 0 || slot >= 4 || n_staged <= 0) return;
+    if (!dflash_w_.loaded || slot < 0 || slot >= 4 || n_staged <= 0 || 16 + n_staged > dflash_tap_cap_) return;
     if (dflash_cache_slot_ != slot || dflash_cache_ctx_len_ != pos_start) return;
     if (pos_start + n_staged > dflash_max_ctx_) {
         dflash_cache_slot_ = -1;
