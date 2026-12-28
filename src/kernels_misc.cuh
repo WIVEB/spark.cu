@@ -5135,12 +5135,13 @@ __global__ void __launch_bounds__(256) ensure_bias_tok_in_cands_k64_kernel(
     int M,
     int V,
     int num_cands,
-    int V_per) {
+    int V_per,
+    int row_off = 0) {
 
     const int m = blockIdx.x;
     if (m >= M || num_cands <= 0 || d_bias_tok == nullptr) return;
 
-    const int b = (V_per > 1) ? (m / V_per) : m;
+    const int b = (V_per > 1) ? ((row_off + m) / V_per) : (row_off + m);
     const int32_t bt = __ldg(d_bias_tok + b);
     if (bt < 0 || bt >= V) return;
 
@@ -5161,11 +5162,12 @@ inline void launch_ensure_bias_tok_in_cands_k64(
     int V,
     int num_cands = 64,
     int V_per = 1,
-    cudaStream_t stream = nullptr) {
+    cudaStream_t stream = nullptr,
+    int row_off = 0) {
     if (M <= 0 || num_cands <= 0 || d_batch_bias_tok == nullptr) return;
     const int tpb = (num_cands <= 64) ? 64 : ((num_cands <= 128) ? 128 : 256);
     ensure_bias_tok_in_cands_k64_kernel<<<M, tpb, 0, stream>>>(
-        d_cand_ids_all, d_batch_bias_tok, M, V, num_cands, V_per);
+        d_cand_ids_all, d_batch_bias_tok, M, V, num_cands, V_per, row_off);
 }
 
 __global__ void __launch_bounds__(128, 4) rescore_candidates_fp8_batch_kernel_v9(
@@ -5180,7 +5182,8 @@ __global__ void __launch_bounds__(128, 4) rescore_candidates_fp8_batch_kernel_v9
     int V,
     int num_cands,
     int V_per = 1,
-    float* __restrict__ out_scores_all = nullptr) { // optional [M, num_cands]
+    float* __restrict__ out_scores_all = nullptr,   // optional [M, num_cands]
+    int row_off = 0) {
 
     const int m = blockIdx.y;
     if (m >= M || num_cands <= 0) return;
@@ -5240,7 +5243,7 @@ __global__ void __launch_bounds__(128, 4) rescore_candidates_fp8_batch_kernel_v9
     for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, offset);
     if (lane == 0) {
         if (d_batch_bias_tok != nullptr && d_batch_bias_val != nullptr) {
-            const int b = (V_per > 1) ? (m / V_per) : m;
+            const int b = (V_per > 1) ? ((row_off + m) / V_per) : (row_off + m);
             const int32_t bt = __ldg(d_batch_bias_tok + b);
             if (bt >= 0 && row == bt) {
                 acc += __ldg(d_batch_bias_val + b);
@@ -5264,13 +5267,14 @@ inline void launch_rescore_candidates_fp8_batch_v9(
     int num_cands = 64,
     int V_per = 1,
     float* out_scores_all = nullptr,
-    cudaStream_t stream = nullptr) {
+    cudaStream_t stream = nullptr,
+    int row_off = 0) {
     if (M <= 0 || num_cands <= 0) return;
     dim3 grid((num_cands + 3) / 4, M);
     rescore_candidates_fp8_batch_kernel_v9<<<grid, 128, 0, stream>>>(
         W, S, h_rows, cand_ids_all, packed_best_all,
         d_batch_bias_tok, d_batch_bias_val,
-        M, V, num_cands, V_per, out_scores_all);
+        M, V, num_cands, V_per, out_scores_all, row_off);
 }
 
 __global__ void rescore_candidates_mxfp4_kernel(

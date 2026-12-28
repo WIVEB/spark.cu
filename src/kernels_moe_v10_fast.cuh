@@ -1185,6 +1185,10 @@ __global__ void __launch_bounds__(256, 1) moe_router_topk10_and_dedup_v10_kernel
                 my_ord[e] = 0u;
             }
         }
+        if constexpr (GATE_SK >= 2) {
+            __threadfence_block();
+            __syncwarp();
+        }
 
         // 10 warp-shuffle argmax passes (0 __syncthreads()!)
 #pragma unroll 1
@@ -2889,6 +2893,10 @@ __global__ void __launch_bounds__(256, 1) moe_router_topk10_and_adaptive_dedup_v
             } else {
                 my_ord[e] = 0u;
             }
+        }
+        if constexpr (GATE_SK >= 2) {
+            __threadfence_block();
+            __syncwarp();
         }
 
 #pragma unroll 1

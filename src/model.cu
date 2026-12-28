@@ -12909,17 +12909,15 @@ void NemoChonkEngine::emit_fast_trunk_lm_head_on_stream(
             d_draft_tmp_v1_, d_draft_tmp_i1_, d_draft_tmp_v2_, d_draft_tmp_i2_,
             cands_sub, d_draft_row_to_vocab_);
         const int vper = std::max(1, V_per);
-        const int32_t* bt_sub = has_bias_ptrs ? (d_bias_tok + (off / vper)) : nullptr;
-        const float*   bv_sub = has_bias_ptrs ? (d_bias_val + (off / vper)) : nullptr;
         if (has_bias_ptrs) {
-            launch_ensure_bias_tok_in_cands_k64(cands_sub, bt_sub, chunk, V, K_rescore, vper, stream_);
+            launch_ensure_bias_tok_in_cands_k64(cands_sub, d_bias_tok, chunk, V, K_rescore, vper, stream_, off);
         }
         const int rescore_blocks = (K_rescore + 3) / 4;
         if (w_lm_head_.dtype == WeightDType::FP8) {
             if (has_bias_ptrs) {
                 launch_rescore_candidates_fp8_batch_v9(
                     w_lm_head_.w_fp8, w_lm_head_.s_ue8m0, h_sub, cands_sub,
-                    d_cs_best_ + off, bt_sub, bv_sub, chunk, V, K_rescore, vper, nullptr, stream_);
+                    d_cs_best_ + off, d_bias_tok, d_bias_val, chunk, V, K_rescore, vper, nullptr, stream_, off);
             } else {
                 rescore_candidates_fp8_batch_kernel<<<dim3(rescore_blocks, chunk), 128, 0, stream_>>>(
                     w_lm_head_.w_fp8, w_lm_head_.s_ue8m0, h_sub, cands_sub,
@@ -12964,17 +12962,15 @@ void NemoChonkEngine::emit_fast_trunk_lm_head_on_stream(
                     d_draft_tmp_v1_, d_draft_tmp_i1_, d_draft_tmp_v2_, d_draft_tmp_i2_,
                     cands_sub, d_draft_row_to_vocab_);
                 const int vper = std::max(1, V_per);
-                const int32_t* bt_sub = has_bias_ptrs ? (d_bias_tok + (off / vper)) : nullptr;
-                const float*   bv_sub = has_bias_ptrs ? (d_bias_val + (off / vper)) : nullptr;
                 if (has_bias_ptrs) {
-                    launch_ensure_bias_tok_in_cands_k64(cands_sub, bt_sub, chunk, V, K_rescore, vper, stream_);
+                    launch_ensure_bias_tok_in_cands_k64(cands_sub, d_bias_tok, chunk, V, K_rescore, vper, stream_, off);
                 }
                 const int rescore_blocks = (K_rescore + 3) / 4;
                 if (w_lm_head_.dtype == WeightDType::FP8) {
                     if (has_bias_ptrs) {
                         launch_rescore_candidates_fp8_batch_v9(
                             w_lm_head_.w_fp8, w_lm_head_.s_ue8m0, h_sub, cands_sub,
-                            d_cs_best_ + off, bt_sub, bv_sub, chunk, V, K_rescore, vper, nullptr, stream_);
+                            d_cs_best_ + off, d_bias_tok, d_bias_val, chunk, V, K_rescore, vper, nullptr, stream_, off);
                     } else {
                         rescore_candidates_fp8_batch_kernel<<<dim3(rescore_blocks, chunk), 128, 0, stream_>>>(
                             w_lm_head_.w_fp8, w_lm_head_.s_ue8m0, h_sub, cands_sub,
